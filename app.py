@@ -3,7 +3,7 @@
 # 部署: /opt/cf-optimizer/app.py, 数据: /opt/cf-optimizer/data/
 # 端口: 8080, 仅局域网访问, 不要暴露到公网.
 # 密钥 (HW_AK/HW_SK/Bark token) 只存在 data/config.json (600), 绝不打印到日志.
-import json, os, re, sqlite3, threading, time, hashlib, hmac, subprocess
+import json, os, re, sqlite3, threading, time, hashlib, hmac, socket, ssl, http.client
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import Request, urlopen
@@ -38,7 +38,11 @@ DEFAULT_CONFIG = {
     "preferred_count": 3,
     "concurrency": 20,
     "port": 443,
-    "download_size_mb": 3,
+    "download_size_mb": 10,
+    "elim_loss_pct": 5,
+    "elim_latency_ms": 250,
+    "speedtest_count": 10,
+    "slowstart_secs": 1,
     "rounds": 2,
     "ipv4_enabled": True,
     "ipv6_enabled": True,
@@ -63,7 +67,8 @@ _cfg_lock = threading.Lock()
 _run_lock = threading.Lock()
 stop_event = threading.Event()
 run_state = {"status": "idle", "phase": "", "progress": 0, "run_id": None,
-             "logs": [], "summary": None, "started_at": None, "next_run": None}
+             "logs": [], "summary": None, "started_at": None, "next_run": None,
+             "tcping_top": None}
 cron_state = {"last_fire_minute": None}
 
 _CARRIER_WORD_RE = re.compile(r"\b(unicom|telecom|mobile|cucc|ctcc|cmcc|bgp|ipv6)\b", re.I)
@@ -158,7 +163,8 @@ def db_insert_result(rid, r):
     cur.execute("""INSERT INTO results(run_id,ip,version,carrier,latency_ms,loss_pct,speed_bps,
         rounds_ok,rounds_total,score) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         (rid, r["ip"], r["version"], r["carrier"], r.get("latency_ms"),
-         r.get("loss_pct"), r.get("speed_bps"), r.get("rounds_ok"), r.get("rounds_total"), r.get("score")))
+         r.get("loss_pct"), r.get("speed_bps"), r.get("rounds_ok"), r.get("rounds_total"),
+         r.get("score")))
     con.commit(); con.close()
 
 def db_insert_ddns(rid, rec):
@@ -173,12 +179,17 @@ def db_insert_ddns(rid, rec):
 def db_clear_results():
     con = sqlite3.connect(DB_PATH); cur = con.cursor()
     cur.execute("DELETE FROM results")
+    try:
+        cur.execute("DELETE FROM sqlite_sequence WHERE name='results'")
+    except Exception:
+        pass
     con.commit(); con.close()
 
 def db_clear_history():
     con = sqlite3.connect(DB_PATH); cur = con.cursor()
     cur.execute("DELETE FROM ddns_history")
     cur.execute("DELETE FROM runs")
+    cur.execute("DELETE FROM results")
     # reset AUTOINCREMENT so the next record is #1 again
     try:
         cur.execute("DELETE FROM sqlite_sequence WHERE name IN ('runs','ddns_history','results')")
@@ -336,7 +347,7 @@ def parse_source_text(text):
         m4 = IPV4_RE.search(line)
         if m4:
             ip = m4.group(0)
-            # skip header/footer lines (no carrier, no latency) e.g. 104.16.0.1 / 104.16.0.2
+            # skip header/footer lines (no carrier, no latency) e.g. 162.159.198.1 / 162.159.197.1
             carrier = _carrier_of(line)
             if carrier is None:
                 if "|" in line and ("ms" in line or "MB/s" in line or "mb/s" in line.lower()):
@@ -390,6 +401,8 @@ def fetch_sources(cfg):
                 counts6[car] = len(parsed6[car])
             per_source.append({"url": url, "counts": counts4, "counts6": counts6,
                                "ipv4": sum(counts4.values()), "ipv6": sum(counts6.values()),
+                               "first4": {c: (parsed4[c][0] if parsed4[c] else None) for c in CARRIERS},
+                               "first6": {c: (parsed6[c][0] if parsed6[c] else None) for c in CARRIERS},
                                "lines": len(text.splitlines())})
             log_msg(f"IP源拉取成功 {url} IPV4 电信{counts4['ctcc']} 联通{counts4['cucc']} 移动{counts4['cmcc']} 多线{counts4['bgp']} | IPV6 电信{counts6['ctcc']} 联通{counts6['cucc']} 移动{counts6['cmcc']} 多线{counts6['bgp']}")
         except Exception as e:
@@ -401,60 +414,270 @@ def fetch_sources(cfg):
             "ipv6": [ip for c in CARRIERS for ip in merged6[c]],
             "total": total4, "total6": total6, "errors": errors, "per_source": per_source}
 
-# ---------------- speed test ----------------
-def test_one_ip(ip, version, cfg):
+def _doh_one(url, headers):
+    """One DoH JSON query; returns [ipv4] or []."""
+    try:
+        req = Request(url, headers=dict(headers, **{"User-Agent": "Mozilla/5.0"}))
+        with urlopen(req, timeout=5) as r:
+            body = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        ips = []
+        for ans in body.get("Answer", []) or []:
+            if ans.get("type") == 1:
+                m = IPV4_RE.search(str(ans.get("data", "")))
+                if m:
+                    ips.append(m.group(0))
+        return ips
+    except Exception:
+        return []
+
+def _getaddrinfo_a(fqdn):
+    """System resolver view (fast locally); returns [ipv4] or []."""
+    try:
+        infos = socket.getaddrinfo(fqdn, 443, socket.AF_INET, socket.SOCK_STREAM)
+        return sorted({info[4][0] for info in infos})
+    except Exception:
+        return []
+
+def _a_records(fqdn):
+    """A records for fqdn from several views in PARALLEL, each capped at
+    ~8s by result timeout (a blackholed DoH request on this network once
+    hung ~50s despite urlopen(timeout=10), so sequential calls are not
+    safe here): Cloudflare DoH, Google DoH, and the local system resolver.
+    The views are complementary — the local resolver sees the line
+    matching the home ISP, a public resolver sees the default line — so
+    all results are merged and deduplicated. Never raises; [] on failure.
+    Stuck workers are abandoned via shutdown(wait=False); the executor
+    threads are daemons and never block the run."""
+    jobs = [
+        ("https://cloudflare-dns.com/dns-query?name=%s&type=A" % quote(fqdn, safe=""),
+         {"Accept": "application/dns-json"}),
+        ("https://dns.google/resolve?name=%s&type=A" % quote(fqdn, safe=""),
+         {"Accept": "application/json"}),
+    ]
+    out = []
+    ex = ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [ex.submit(_doh_one, url, h) for url, h in jobs]
+        futs.append(ex.submit(_getaddrinfo_a, fqdn))
+        for fut in futs:
+            try:
+                for ip in fut.result(timeout=8) or []:
+                    # Drop non-public addresses: some resolvers answer with
+                    # fake/proxy IPs (e.g. 198.18.0.0/15 benchmarking range)
+                    # for these hostnames — they are unroutable and must
+                    # never enter the test pool.
+                    try:
+                        import ipaddress
+                        if not ipaddress.ip_address(ip).is_global:
+                            continue
+                    except Exception:
+                        continue
+                    if ip not in out:
+                        out.append(ip)
+            except Exception:
+                continue
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+def fetch_existing_dns_ips(cfg, merged):
+    """Fetch A records of yx/cu/ct/cm.<domain> (the IPs currently deployed
+    by DDNS) and add the ones not already in the source lists to the
+    Unicom test pool (merged['cucc']). Returns (new_ips, dup_ips).
+    Never raises: on any failure logs a warning and returns ([], [])."""
+    domain = (cfg.get("domain") or "").strip().rstrip(".")
+    px = cfg.get("prefixes", {})
+    if not domain:
+        return [], []
+    new_ips, dup_ips = [], []
+    counts = {}
+    all_dns = set()  # unique IPs fetched from DNS across all hostnames
+    try:
+        # All A records of the public domain as ONE pool (no carrier split):
+        # yx/cu/ct/cm.<domain> plus the bare <domain> itself.
+        targets = [("yx", f"{px.get('yx', 'yx')}.{domain}"),
+                   ("cu", f"{px.get('cu', 'cu')}.{domain}"),
+                   ("ct", f"{px.get('ct', 'ct')}.{domain}"),
+                   ("cm", f"{px.get('cm', 'cm')}.{domain}"),
+                   ("bare", domain)]
+        ex = ThreadPoolExecutor(max_workers=5)
+        try:
+            futs = {ex.submit(_a_records, fqdn): (key, fqdn) for key, fqdn in targets}
+            for fut in as_completed(futs):
+                key, fqdn = futs[fut]
+                try:
+                    ips = fut.result(timeout=15)
+                except Exception as e:
+                    log_msg(f"警告: 查询现有 DNS {fqdn} A 记录失败: {e}")
+                    counts[key] = 0
+                    continue
+                counts[key] = len(ips)
+                if not ips:
+                    log_msg(f"警告: {fqdn} 无 A 记录, 跳过")
+                    continue
+                for ip in ips:
+                    if ip in all_dns:
+                        continue  # same IP under another hostname (e.g. bare CNAME -> yx)
+                    all_dns.add(ip)
+                    if ip in merged.get("cucc", []):
+                        if ip not in dup_ips:
+                            dup_ips.append(ip)
+                    else:
+                        new_ips.append(ip)
+                        merged.setdefault("cucc", []).append(ip)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    except Exception as e:
+        log_msg(f"警告: 获取现有 DDNS IP 失败: {e}")
+        return new_ips, dup_ips
+    merged_total = len(all_dns)
+    log_msg(f"EXISTING DNS A: yx={counts.get('yx', 0)} cu={counts.get('cu', 0)} "
+            f"ct={counts.get('ct', 0)} cm={counts.get('cm', 0)} bare={counts.get('bare', 0)}, "
+            f"MERGED TOTAL={merged_total}, NEW={len(new_ips)} "
+            f"{','.join(new_ips) if new_ips else '—'} | 已在源中{len(dup_ips)}个 "
+            f"{','.join(dup_ips) if dup_ips else '—'} (按联通候选参与本地测速)")
+    return new_ips, dup_ips
+
+# ---------------- TCPing + speed test ----------------
+# ICMP ping is NOT used anywhere: latency is measured with TCP connect
+# (socket.create_connection to ip:port), which works without ICMP.
+# Downloads use stdlib http.client over TLS with SNI = test host
+# (no curl subprocess either).
+
+def tcping(ip, port, timeout=3.0):
+    """One TCP connect; returns connect time in ms, or None on failure."""
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return (time.monotonic() - t0) * 1000.0
+    except Exception:
+        return None
+
+def tcping_one(ip, version, cfg):
+    """Stage 1: TCPing only, no download. Returns avg latency + loss."""
     port = int(cfg.get("port", 443))
-    dl_bytes = int(cfg.get("download_size_mb", 3)) * 1000000
-    host = cfg.get("test_host", "speed.cloudflare.com")
     rounds = int(cfg.get("rounds", 2))
-    latencies, speeds, ok = [], [], 0
-    loss = 100.0
+    lats, fails = [], 0
+    per_round = []
     for _ in range(rounds):
         if stop_event.is_set():
             break
-        try:
-            p = subprocess.run(["ping", "-c", "2", "-W", "2", ip],
-                               capture_output=True, text=True, timeout=12)
-            out = p.stdout or ""
-            m = re.search(r"rtt min/avg/max[^=]*=\s*[\d.]+/([\d.]+)/", out)
-            if m:
-                latencies.append(float(m.group(1)))
-            m2 = re.search(r"(\d+)% packet loss", out)
-            if m2:
-                loss = float(m2.group(1))
-        except Exception:
-            pass
-        try:
-            if version == 6:
-                resolve = f"{host}:{port}:[{ip}]"
-                cmd = ["curl", "-6", "-s", "-o", "/dev/null", "-w",
-                       "%{http_code} %{time_total} %{speed_download} %{size_download}",
-                       "--resolve", resolve, f"https://{host}/__down?bytes={dl_bytes}",
-                       "--connect-timeout", "5", "--max-time", "30"]
-            else:
-                resolve = f"{host}:{port}:{ip}"
-                cmd = ["curl", "-s", "-o", "/dev/null", "-w",
-                       "%{http_code} %{time_total} %{speed_download} %{size_download}",
-                       "--resolve", resolve, f"https://{host}/__down?bytes={dl_bytes}",
-                       "--connect-timeout", "5", "--max-time", "30"]
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
-            parts = (p.stdout or "").strip().split()
-            if len(parts) >= 4 and parts[0] == "200":
-                try:
-                    sp = float(parts[2])
-                except Exception:
-                    sp = 0.0
-                if sp > 0:
-                    speeds.append(sp)
-                    ok += 1
-        except Exception:
-            pass
-    avg_lat = sum(latencies) / len(latencies) if latencies else None
-    avg_sp = sum(speeds) / len(speeds) if speeds else 0.0
-    score = avg_sp - (avg_lat or 9999) * 1000.0 if ok else 0.0
-    return {"ip": ip, "version": version, "latency_ms": round(avg_lat, 2) if avg_lat is not None else None,
-            "loss_pct": loss, "speed_bps": avg_sp, "rounds_ok": ok,
-            "rounds_total": rounds, "score": score}
+        ms = tcping(ip, port, timeout=3.0)
+        per_round.append(round(ms, 2) if ms is not None else None)
+        if ms is None:
+            fails += 1
+        else:
+            lats.append(ms)
+    avg_lat = sum(lats) / len(lats) if lats else None
+    loss_rate = (fails / rounds) if rounds else 1.0
+    return {"ip": ip, "version": version, "carrier": "cucc",
+            "latency_ms": round(avg_lat, 2) if avg_lat is not None else None,
+            "loss_rate": loss_rate, "loss_pct": round(loss_rate * 100.0, 2),
+            "rounds_ok": len(lats), "rounds_total": rounds,
+            "rounds": per_round}
+
+class _SNIConn(http.client.HTTPSConnection):
+    """HTTPS to a literal IP with SNI/Host set to the test host."""
+    def __init__(self, ip, sni, timeout=30):
+        self._ctx = ssl.create_default_context()
+        super().__init__(ip, 443, timeout=timeout, context=self._ctx)
+        self._ip, self._sni = ip, sni
+    def connect(self):
+        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._ctx.wrap_socket(self.sock, server_hostname=self._sni)
+
+def _download_round(ip, cfg):
+    """One HTTPS download round via SNI connection.
+    Returns (sustained_speed_bps, time_total, mode) where mode is
+    'sustained' (measured on bytes received after first_byte + slowstart
+    seconds, i.e. past the TCP slow-start ramp) or 'fallback' (the body
+    transfer was shorter than the slow-start window, so the overall body
+    average is used instead — TLS handshake time is still excluded).
+    Returns None on failure."""
+    host = cfg.get("test_host", "speed.cloudflare.com")
+    dl_bytes = int(cfg.get("download_size_mb", 10)) * 1000000
+    slowstart = float(cfg.get("slowstart_secs", 5))
+    try:
+        c = _SNIConn(ip, host, timeout=60)
+        t0 = time.monotonic()
+        c.request("GET", f"/__down?bytes={dl_bytes}",
+                  headers={"Host": host, "User-Agent": "Mozilla/5.0", "Connection": "close"})
+        r = c.getresponse()
+        if r.status != 200:
+            c.close()
+            return None
+        timeline = []  # (elapsed_since_request, total_body_bytes)
+        total = 0
+        t_first = None
+        while True:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            now = time.monotonic() - t0
+            if t_first is None:
+                t_first = now
+            timeline.append((now, total))
+        c.close()
+        if not timeline or total <= 0 or t_first is None:
+            return None
+        t_end = timeline[-1][0]
+        body_time = t_end - t_first
+        ss_mark = t_first + slowstart
+        if t_end > ss_mark and body_time > slowstart:
+            bytes_at_ss = 0
+            for t, b in timeline:
+                if t <= ss_mark:
+                    bytes_at_ss = b
+                else:
+                    break
+            sust_bytes = total - bytes_at_ss
+            sust_time = t_end - ss_mark
+            if sust_bytes > 0 and sust_time > 0:
+                return (sust_bytes / sust_time, t_end, "sustained")
+        if body_time > 0:
+            return (total / body_time, t_end, "fallback")
+        return None
+    except Exception:
+        return None
+
+def compute_score(speed_bps, latency_ms, loss_rate):
+    """Weighted score: (speed_mbps*0.7 + (300-min(latency,300))*0.3)
+    * max(0, 1-loss_rate*2). loss_rate is a fraction 0..1."""
+    speed_mbps = (speed_bps or 0.0) * 8.0 / 1e6
+    lat = latency_ms if latency_ms is not None else 300.0
+    penalty = max(0.0, 1.0 - (loss_rate or 0.0) * 2.0)
+    return (speed_mbps * 0.7 + (300.0 - min(lat, 300.0)) * 0.3) * penalty
+
+def speedtest_one(ip, version, stage1, cfg):
+    """Stage 2: ROUNDS download rounds for one survivor.
+    Returns a result dict (score in 'score') or None on fatal error."""
+    rounds = int(cfg.get("rounds", 2))
+    speeds, modes = [], []
+    ok = 0
+    for _ in range(rounds):
+        if stop_event.is_set():
+            break
+        res = _download_round(ip, cfg)
+        if res is not None:
+            sp, _tt, mode = res
+            if sp > 0:
+                speeds.append(sp)
+                modes.append(mode)
+                ok += 1
+    if not speeds:
+        return {"ip": ip, "version": version, "carrier": "cucc",
+                "latency_ms": stage1["latency_ms"], "loss_rate": stage1["loss_rate"],
+                "loss_pct": stage1["loss_pct"], "speed_bps": 0.0,
+                "rounds_ok": 0, "rounds_total": rounds, "score": 0.0,
+                "mode": "failed"}
+    avg_sp = sum(speeds) / len(speeds)
+    raw = compute_score(avg_sp, stage1["latency_ms"], stage1["loss_rate"])
+    return {"ip": ip, "version": version, "carrier": "cucc",
+            "latency_ms": stage1["latency_ms"], "loss_rate": stage1["loss_rate"],
+            "loss_pct": stage1["loss_pct"], "speed_bps": avg_sp,
+            "rounds_ok": ok, "rounds_total": rounds, "score": raw,
+            "mode": modes[-1] if modes else "fallback"}
 
 # ---------------- Huawei Cloud DNS ----------------
 def _sha256_hex(s):
@@ -557,12 +780,15 @@ def do_ddns(cfg, selections):
         log_msg(f"DDNS失败: {err}")
         return [], False
     log_msg(f"DDNS域名 {domain}. zone_id已定位")
+    # selections arrive final: unicom is already top-N by score; telecom /
+    # mobile / bgp / ipv6 are per-source lists (variable length, NOT limited
+    # by preferred_count). Do not slice them back down to N.
     n = int(cfg.get("preferred_count", 3))
     unicom = selections.get("unicom", [])[:n]
-    telecom = selections.get("telecom", [])[:n]
-    mobile = selections.get("mobile", [])[:n]
-    bgp = selections.get("bgp", [])[:n]
-    ipv6 = selections.get("ipv6", [])[:n]
+    telecom = list(selections.get("telecom", []))
+    mobile = list(selections.get("mobile", []))
+    bgp = list(selections.get("bgp", []))
+    ipv6 = list(selections.get("ipv6", []))
     # yx = union of all carrier IPs being DDNS'd (ct + cu + cm, dedup, order unicom/telecom/mobile)
     yx_union = []
     for ip in unicom + telecom + mobile:
@@ -640,7 +866,8 @@ def run_full():
     db_clear_results()
     with _run_lock:
         run_state.update({"status": "running", "phase": "FETCH", "progress": 5,
-                          "started_at": started_str, "logs": [], "summary": None})
+                          "started_at": started_str, "logs": [], "summary": None,
+                          "tcping_top": None})
     rid = db_insert_run(started_str)
     with _run_lock:
         run_state["run_id"] = rid
@@ -660,27 +887,51 @@ def run_full():
         log_msg(f"IP源合计 IPV4 电信{len(merged['ctcc'])} 联通{len(merged['cucc'])} 移动{len(merged['cmcc'])} 多线{len(merged['bgp'])} | IPV6 电信{len(merged6['ctcc'])} 联通{len(merged6['cucc'])} 移动{len(merged6['cmcc'])} 多线{len(merged6['bgp'])}")
         with _run_lock:
             run_state.update({"source_total": fetched["total"], "source_total6": fetched["total6"]})
+        # Item 7: existing DDNS IPs (yx/cu/ct/cm.<domain> A records) join the
+        # Unicom test pool so the currently deployed IPs are re-tested too.
+        existing_new, existing_dup = fetch_existing_dns_ips(cfg, merged)
+        candidates_n += len(existing_new)
+        existing_info = {"added": existing_new, "already": existing_dup}
         if stop_event.is_set():
             raise _Stopped()
         n = int(cfg.get("preferred_count", 3))
-        selections["telecom"] = merged["ctcc"][:n]
-        selections["mobile"] = merged["cmcc"][:n]
-        selections["bgp"] = merged["bgp"][:n]
+        rounds = int(cfg.get("rounds", 2))
+        elim_loss = float(cfg.get("elim_loss_pct", 5))
+        elim_lat = float(cfg.get("elim_latency_ms", 300))
+        st_count = int(cfg.get("speedtest_count", 10))
+        # --- Item 5: non-Unicom = per-source FIRST IP, NOT limited by COUNT ---
+        def _per_source_first(key, carrier):
+            out = []
+            for s in fetched["per_source"]:
+                ip = (s.get(key) or {}).get(carrier)
+                if ip and ip not in out:
+                    out.append(ip)
+            return out
+        selections["telecom"] = _per_source_first("first4", "ctcc")
+        selections["mobile"] = _per_source_first("first4", "cmcc")
+        selections["bgp"] = _per_source_first("first4", "bgp")
+        telecom6 = _per_source_first("first6", "ctcc")
+        mobile6 = _per_source_first("first6", "cmcc")
+        log_msg(f"非联通按源取首: 电信{len(selections['telecom'])}个 {','.join(selections['telecom'])} | 移动{len(selections['mobile'])}个 {','.join(selections['mobile'])} | 多线{len(selections['bgp'])}个")
+        # --- Stage 1: TCPing screening (no download) ---
         with _run_lock:
-            run_state.update({"phase": "TEST", "progress": 20})
+            run_state.update({"phase": "TCPING", "progress": 20})
         test_targets = []
         if cfg.get("ipv4_enabled", True):
             for ip in merged["cucc"]:
-                test_targets.append((ip, 4, "cucc"))
+                test_targets.append((ip, 4))
         if cfg.get("ipv6_enabled", True):
             for ip in merged6["cucc"]:
-                test_targets.append((ip, 6, "cucc"))
-        tested_results = []
+                test_targets.append((ip, 6))
+        stage1 = {}  # (ip, ver) -> tcping result
+        stage_stats = {"tested": 0, "survivors": 0, "elim_loss": 0, "elim_latency": 0,
+                       "stage2_tested": 0}
+        tcp_top = []
         if test_targets:
-            log_msg(f"开始测速 UNICOM 候选 {len(test_targets)} 个, 并发{cfg.get('concurrency',20)}, 端口{cfg.get('port',443)}, {cfg.get('download_size_mb',3)}MB x {cfg.get('rounds',2)}轮")
+            log_msg(f"第一阶段 TCPING 海选 UNICOM 候选 {len(test_targets)} 个, {rounds}轮, 淘汰: 丢包>{elim_loss:.0f}% 或 延迟>{elim_lat:.0f}ms, 并发{cfg.get('concurrency', 20)}")
             conc = max(1, int(cfg.get("concurrency", 20)))
             with ThreadPoolExecutor(max_workers=conc) as ex:
-                futs = {ex.submit(test_one_ip, ip, ver, cfg): (ip, ver) for ip, ver, _ in test_targets}
+                futs = {ex.submit(tcping_one, ip, ver, cfg): (ip, ver) for ip, ver in test_targets}
                 done = 0
                 for fut in as_completed(futs):
                     done += 1
@@ -692,27 +943,108 @@ def run_full():
                         r = fut.result()
                     except Exception:
                         ip, ver = futs[fut]
-                        r = {"ip": ip, "version": ver, "latency_ms": None, "loss_pct": 100.0,
-                             "speed_bps": 0.0, "rounds_ok": 0, "rounds_total": int(cfg.get("rounds", 2)), "score": 0.0}
-                    r["carrier"] = "cucc"
-                    tested_results.append(r)
-                    db_insert_result(rid, r)
+                        r = {"ip": ip, "version": ver, "carrier": "cucc", "latency_ms": None,
+                             "loss_rate": 1.0, "loss_pct": 100.0, "rounds_ok": 0, "rounds_total": rounds,
+                             "rounds": [None] * rounds}
+                    stage1[(r["ip"], r["version"])] = r
                     with _run_lock:
-                        run_state["progress"] = 20 + int(50 * done / max(1, len(test_targets)))
-            tested_n = len(tested_results)
-            v4_ok = [r for r in tested_results if r["version"] == 4 and r["rounds_ok"] > 0]
-            v6_ok = [r for r in tested_results if r["version"] == 6 and r["rounds_ok"] > 0]
-            v4_ok.sort(key=lambda r: (-r["speed_bps"], r["latency_ms"] if r["latency_ms"] is not None else 9999))
-            v6_ok.sort(key=lambda r: (-r["speed_bps"], r["latency_ms"] if r["latency_ms"] is not None else 9999))
-            selections["unicom"] = [r["ip"] for r in v4_ok[:n]]
-            selections["ipv6"] = [r["ip"] for r in v6_ok[:n]]
-            for r in v4_ok[:n]:
-                lat = f"{r['latency_ms']:.2f}" if r["latency_ms"] is not None else "-"
-                log_msg(f"UNICOM 优选 {r['ip']} 延迟{lat}ms 速度{r['speed_bps']/1000000:.2f}MB/s")
-            if not v4_ok:
-                log_msg("警告: UNICOM 测速无成功结果, 将用多线前 N 个做 YX 默认回退")
+                        run_state["progress"] = 20 + int(25 * done / max(1, len(test_targets)))
+            stage_stats["tested"] = len(stage1)
+            # eliminate by loss / latency
+            survivors4, survivors6 = [], []
+            for (ip, ver), r in stage1.items():
+                lat = r["latency_ms"]
+                loss_ok = r["loss_rate"] * 100.0 <= elim_loss
+                lat_ok = lat is not None and lat <= elim_lat
+                if not loss_ok:
+                    stage_stats["elim_loss"] += 1
+                    log_msg(f"ELIMINATE {ip} LOSS {r['loss_pct']:.2f}% > {elim_loss:.0f}%")
+                elif not lat_ok:
+                    stage_stats["elim_latency"] += 1
+                    lat_s = f"{lat:.2f}ms" if lat is not None else "TIMEOUT"
+                    log_msg(f"ELIMINATE {ip} LATENCY {lat_s} > {elim_lat:.0f}ms")
+                else:
+                    (survivors4 if ver == 4 else survivors6).append(r)
+            survivors4.sort(key=lambda r: r["latency_ms"] if r["latency_ms"] is not None else 9999)
+            survivors6.sort(key=lambda r: r["latency_ms"] if r["latency_ms"] is not None else 9999)
+            stage_stats["survivors"] = len(survivors4) + len(survivors6)
+            log_msg(f"第一阶段完成: 测试{len(stage1)}个, 淘汰丢包{stage_stats['elim_loss']}个, 淘汰延迟{stage_stats['elim_latency']}个, 剩余{stage_stats['survivors']}个")
+            # TCPing TOP IPV4 # 10: IPv4 survivors only, by avg latency asc, top 10
+            _v4_surv = sorted(survivors4,
+                              key=lambda r: r["latency_ms"] if r["latency_ms"] is not None else 9999)
+            tcp_top = [{"ip": r["ip"], "version": r["version"],
+                        "rounds": r.get("rounds") or [],
+                        "avg": r["latency_ms"]} for r in _v4_surv[:10] if ":" not in r["ip"]]
+            with _run_lock:
+                run_state["tcping_top"] = tcp_top
+            # --- Stage 2: real download test, top speedtest_count per version ---
+            stage2_targets = survivors4[:st_count] + survivors6[:st_count]
+            tested_n = len(stage1)
+            if stage2_targets:
+                with _run_lock:
+                    run_state.update({"phase": "SPEEDTEST", "progress": 50})
+                log_msg(f"第二阶段测速: 前{st_count}个低延迟 IP (IPV4 {min(len(survivors4), st_count)}个 + IPV6 {min(len(survivors6), st_count)}个), {cfg.get('download_size_mb', 10)}MB x {rounds}轮, 慢启{cfg.get('slowstart_secs', 5)}s")
+                stage2 = []
+                with ThreadPoolExecutor(max_workers=conc) as ex:
+                    futs = {ex.submit(speedtest_one, r["ip"], r["version"], r, cfg): (r["ip"], r["version"]) for r in stage2_targets}
+                    done = 0
+                    for fut in as_completed(futs):
+                        done += 1
+                        if stop_event.is_set():
+                            for f in futs:
+                                f.cancel()
+                            raise _Stopped()
+                        try:
+                            r = fut.result()
+                        except Exception:
+                            r = None
+                        if r is None:
+                            continue
+                        stage2.append(r)
+                        with _run_lock:
+                            run_state["progress"] = 50 + int(20 * done / max(1, len(stage2_targets)))
+                stage_stats["stage2_tested"] = len(stage2)
+                # No location-based filtering: every Stage 2 result is kept and the
+                # score is the raw weighted score (no location factor).
+                kept = list(stage2)
+                for r in kept:
+                    r["raw_score"] = round(r["score"], 2)
+                    r["score"] = round(r["score"], 2)
+                v4 = [r for r in kept if r["version"] == 4 and r["rounds_ok"] > 0]
+                v6 = [r for r in kept if r["version"] == 6 and r["rounds_ok"] > 0]
+                v4.sort(key=lambda r: -r["score"])
+                v6.sort(key=lambda r: -r["score"])
+                selections["unicom"] = [r["ip"] for r in v4[:n]]
+                v6_top = [r["ip"] for r in v6[:n]]
+                # IPv6 list = Unicom v6 tested top-N + Telecom/Mobile v6 per-source first
+                ipv6_list = []
+                for ip in v6_top + telecom6 + mobile6:
+                    if ip not in ipv6_list:
+                        ipv6_list.append(ip)
+                selections["ipv6"] = ipv6_list
+                for r in v4[:n] + v6[:n]:
+                    lat = f"{r['latency_ms']:.2f}" if r["latency_ms"] is not None else "-"
+                    log_msg(f"UNICOM 优选 {r['ip']} 延迟{lat}ms 速度{r['speed_bps']/1000000:.2f}MB/s 丢包{r['loss_pct']:.2f}% 评分{r['score']:.2f} [{r.get('mode', '')}]")
+                for r in kept:
+                    db_insert_result(rid, r)
+                if not v4 and not v6:
+                    log_msg("警告: 第二阶段测速无成功结果, 将用多线前 N 个做 YX 默认回退")
+            else:
+                tested_n = len(stage1)
+                log_msg("警告: 第一阶段无幸存者, 跳过第二阶段测速")
+                selections["unicom"] = []
+                ipv6_list = []
+                for ip in telecom6 + mobile6:
+                    if ip not in ipv6_list:
+                        ipv6_list.append(ip)
+                selections["ipv6"] = ipv6_list
         else:
+            tested_n = 0
             log_msg("警告: 无 UNICOM 候选可测")
+            selections["ipv6"] = []
+            for ip in telecom6 + mobile6:
+                if ip not in selections["ipv6"]:
+                    selections["ipv6"].append(ip)
         if stop_event.is_set():
             raise _Stopped()
         # GUARD: no IP data to submit -> skip DDNS and Bark entirely.
@@ -732,7 +1064,8 @@ def run_full():
                         "mobile": selections["mobile"], "bgp": selections["bgp"],
                         "ipv6": selections["ipv6"], "yx_union": [],
                         "ddns": [], "source_total": fetched["total"],
-                        "source_total6": fetched["total6"]}
+                        "source_total6": fetched["total6"], "tcping_top": tcp_top,
+                        "existing_dns": existing_info}
             with _run_lock:
                 run_state.update({"status": "FAILED", "phase": "DONE",
                                   "progress": 100, "summary": _summary})
@@ -783,7 +1116,8 @@ def run_full():
         summary = {"unicom": selections["unicom"], "telecom": selections["telecom"],
                    "mobile": selections["mobile"], "bgp": selections["bgp"], "ipv6": selections["ipv6"],
                    "yx_union": yx_union, "ddns": ddns_results, "source_total": fetched["total"],
-                   "source_total6": fetched["total6"]}
+                   "source_total6": fetched["total6"], "stage": stage_stats, "tcping_top": tcp_top,
+                   "existing_dns": existing_info}
         with _run_lock:
             run_state.update({"status": "DONE" if ddns_ok else "FAILED", "phase": "DONE",
                               "progress": 100, "summary": summary})
@@ -837,6 +1171,7 @@ def start_run():
             return None
         run_state["logs"] = []
         run_state["summary"] = None
+        run_state["tcping_top"] = None
     stop_event.clear()
     db_clear_results()
     t = threading.Thread(target=run_full, daemon=True)
@@ -921,7 +1256,9 @@ textarea{text-align:left}
 <form id="cfgForm" onsubmit="saveCfg(event)">
 <div class="row"><div class="field"><label>公网域名 DOMAIN</label><input name="domain"></div><div class="field small"><label>TTL</label><input name="ttl" type="number"></div></div>
 <div class="row"><div class="field"><label>优选数量 COUNT</label><input name="preferred_count" type="number" min="1" max="10"></div><div class="field"><label>并发 CONCURRENCY</label><input name="concurrency" type="number" min="1" max="50"></div><div class="field"><label>端口 PORT</label><input name="port" type="number"></div></div>
-<div class="row"><div class="field"><label>下载大小 MB</label><input name="download_size_mb" type="number" min="1" max="20"></div><div class="field"><label>轮数 ROUNDS</label><input name="rounds" type="number" min="1" max="5"></div><div class="field"><label>CRON 开关</label><select name="cron_enabled"><option value="false">关闭 OFF</option><option value="true">开启 ON</option></select></div></div>
+<div class="row"><div class="field"><label>下载大小 MB</label><input name="download_size_mb" type="number" min="1" max="50"></div><div class="field"><label>轮数 ROUNDS</label><input name="rounds" type="number" min="1" max="5"></div><div class="field"><label>CRON 开关</label><select name="cron_enabled"><option value="false">关闭 OFF</option><option value="true">开启 ON</option></select></div></div>
+<div class="row"><div class="field"><label>淘汰丢包 % ELIM LOSS</label><input name="elim_loss_pct" type="number" min="0" max="100"></div><div class="field"><label>淘汰延迟 MS LATENCY</label><input name="elim_latency_ms" type="number" min="50" max="2000"></div><div class="field"><label>测速数量 SPEED COUNT</label><input name="speedtest_count" type="number" min="1" max="30"></div><div class="field"><label>慢启时间 S SLOWSTART</label><input name="slowstart_secs" type="number" min="0" max="30"></div></div>
+<div class="row"><div class="field"><label style="color:var(--muted)">注: 电信/移动按每个 IP 源取第一个, 不受优选数量 COUNT 限制; 仅联通本地测速后按评分取前 N 个。</label></div></div>
 <div class="row"><div class="field"><label>CRON 表达式 (例 0 */6 * * *)</label><input name="cron_expr" placeholder="空=手动"></div></div>
 <div class="row"><div class="field"><label>IPV4 开关</label><select name="ipv4_enabled"><option value="true">开启 ON</option><option value="false">关闭 OFF</option></select></div><div class="field"><label>IPV6 开关</label><select name="ipv6_enabled"><option value="true">开启 ON</option><option value="false">关闭 OFF</option></select></div><div class="field"><label>DDNS 开关</label><select name="ddns_enabled"><option value="true">开启 ON</option><option value="false">关闭 OFF</option></select></div></div>
 <div class="row"><div class="field"><label>优选前缀 YX</label><input name="prefix_yx"></div><div class="field"><label>电信前缀 CT</label><input name="prefix_ct"></div><div class="field"><label>联通前缀 CU</label><input name="prefix_cu"></div><div class="field"><label>移动前缀 CM</label><input name="prefix_cm"></div><div class="field"><label>IPV6前缀 AAAA</label><input name="prefix_ipv6"></div></div>
@@ -939,6 +1276,7 @@ textarea{text-align:left}
 <div class="status-row"><div id="progress" class="mono">PROGRESS: -% PHASE: - STATUS: -</div><div id="srcTotal" class="mono" style="color:var(--cyan);font-size:12px">IP源合计: —</div></div><pre class="term" id="logs">等待运行…</pre></div>
 <div class="card"><h2>CURRENT BEST // 当前最优</h2><div class="term" id="best">—</div></div>
 <div class="card"><h2>RECENT RESULTS // 最近结果 (双击 IP 复制)</h2><div id="results">—</div></div>
+<div class="card"><h2>TCPING TOP IPV4 # 10 // TCPing 前 10</h2><div id="tcpingTop">—</div></div>
 <div class="card"><div class="card-head"><h2>DDNS HISTORY // DDNS 历史</h2><button onclick="clearHistory()">CLEAR // 清除记录</button></div>
 <div class="term" id="history">—</div></div>
 </div></div>
@@ -953,15 +1291,15 @@ async function toggleTheme(){let t=document.documentElement.getAttribute('data-t
 async function loadCfg(){cfg=await api('/api/config');document.getElementById('domainShow').textContent=cfg.domain||'';
 let saved=null;try{saved=localStorage.getItem('cf-theme');}catch(e){}
 applyTheme(saved||cfg.theme||'dark');
-let f=document.getElementById('cfgForm');let m={domain:cfg.domain,preferred_count:cfg.preferred_count,concurrency:cfg.concurrency,port:cfg.port,download_size_mb:cfg.download_size_mb,rounds:cfg.rounds,ttl:cfg.ttl,cron_enabled:String(!!cfg.cron_enabled),cron_expr:cfg.cron_expr||'',ipv4_enabled:String(cfg.ipv4_enabled),ipv6_enabled:String(cfg.ipv6_enabled),ddns_enabled:String(cfg.ddns_enabled),prefix_yx:cfg.prefixes.yx,prefix_ct:cfg.prefixes.ct,prefix_cu:cfg.prefixes.cu,prefix_cm:cfg.prefixes.cm,prefix_ipv6:cfg.prefixes.ipv6,sources:(cfg.sources||[]).join('\\n'),hw_ak:cfg.hw_ak,hw_sk:cfg.hw_sk,bark_token:cfg.bark_token};
+let f=document.getElementById('cfgForm');let m={domain:cfg.domain,preferred_count:cfg.preferred_count,concurrency:cfg.concurrency,port:cfg.port,download_size_mb:cfg.download_size_mb,rounds:cfg.rounds,elim_loss_pct:cfg.elim_loss_pct,elim_latency_ms:cfg.elim_latency_ms,speedtest_count:cfg.speedtest_count,slowstart_secs:cfg.slowstart_secs,ttl:cfg.ttl,cron_enabled:String(!!cfg.cron_enabled),cron_expr:cfg.cron_expr||'',ipv4_enabled:String(cfg.ipv4_enabled),ipv6_enabled:String(cfg.ipv6_enabled),ddns_enabled:String(cfg.ddns_enabled),prefix_yx:cfg.prefixes.yx,prefix_ct:cfg.prefixes.ct,prefix_cu:cfg.prefixes.cu,prefix_cm:cfg.prefixes.cm,prefix_ipv6:cfg.prefixes.ipv6,sources:(cfg.sources||[]).join('\\n'),hw_ak:cfg.hw_ak,hw_sk:cfg.hw_sk,bark_token:cfg.bark_token};
 for(let k in m){if(f[k])f[k].value=m[k];}}
-async function saveCfg(e){e.preventDefault();document.getElementById('cronErr').textContent='';let f=new FormData(e.target);let body={domain:f.get('domain'),preferred_count:+f.get('preferred_count'),concurrency:+f.get('concurrency'),port:+f.get('port'),download_size_mb:+f.get('download_size_mb'),rounds:+f.get('rounds'),ttl:+f.get('ttl'),cron_enabled:f.get('cron_enabled')==='true',cron_expr:(f.get('cron_expr')||'').trim(),ipv4_enabled:f.get('ipv4_enabled')==='true',ipv6_enabled:f.get('ipv6_enabled')==='true',ddns_enabled:f.get('ddns_enabled')==='true',prefixes:{yx:f.get('prefix_yx'),ct:f.get('prefix_ct'),cu:f.get('prefix_cu'),cm:f.get('prefix_cm'),ipv6:f.get('prefix_ipv6')},sources:f.get('sources').split('\\n').map(s=>s.trim()).filter(Boolean),hw_ak:f.get('hw_ak'),hw_sk:f.get('hw_sk'),bark_token:f.get('bark_token')};
+async function saveCfg(e){e.preventDefault();document.getElementById('cronErr').textContent='';let f=new FormData(e.target);let body={domain:f.get('domain'),preferred_count:+f.get('preferred_count'),concurrency:+f.get('concurrency'),port:+f.get('port'),download_size_mb:+f.get('download_size_mb'),rounds:+f.get('rounds'),elim_loss_pct:+f.get('elim_loss_pct'),elim_latency_ms:+f.get('elim_latency_ms'),speedtest_count:+f.get('speedtest_count'),slowstart_secs:+f.get('slowstart_secs'),ttl:+f.get('ttl'),cron_enabled:f.get('cron_enabled')==='true',cron_expr:(f.get('cron_expr')||'').trim(),ipv4_enabled:f.get('ipv4_enabled')==='true',ipv6_enabled:f.get('ipv6_enabled')==='true',ddns_enabled:f.get('ddns_enabled')==='true',prefixes:{yx:f.get('prefix_yx'),ct:f.get('prefix_ct'),cu:f.get('prefix_cu'),cm:f.get('prefix_cm'),ipv6:f.get('prefix_ipv6')},sources:f.get('sources').split('\\n').map(s=>s.trim()).filter(Boolean),hw_ak:f.get('hw_ak'),hw_sk:f.get('hw_sk'),bark_token:f.get('bark_token')};
 let r=await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 if(r.ok){document.getElementById('saveMsg').textContent='SAVED // 已保存';showToast('SAVED // 已保存');loadCfg();}
 else{document.getElementById('cronErr').textContent=r.error||'SAVE FAILED';document.getElementById('saveMsg').textContent='';showToast('SAVE FAILED // 保存失败: '+(r.error||''));}}
 async function startRun(){showToast('TEST STARTED // 开始测试');let r=await api('/api/run',{method:'POST'});if(!r.ok){showToast('START FAILED // 开始失败: '+(r.error||''));}refreshAll();}
 async function stopRun(){let r=await api('/api/stop',{method:'POST'});showToast(r.ok?'STOPPING... // 正在终止':'STOP FAILED');refreshAll();}
-async function clearHistory(){let r=await api('/api/history/clear',{method:'POST'});if(r.ok){document.getElementById('history').textContent='—';showToast('HISTORY CLEARED // 记录已清除');}refreshAll();}
+async function clearHistory(){let r=await api('/api/history/clear',{method:'POST'});if(r.ok){document.getElementById('history').textContent='—';document.getElementById('tcpingTop').textContent='—';showToast('HISTORY CLEARED // 记录已清除');}refreshAll();}
 let _toastTimer=null;function showToast(t){let el=document.getElementById('toast');el.textContent=t;el.style.display='block';if(_toastTimer)clearTimeout(_toastTimer);_toastTimer=setTimeout(()=>{el.style.display='none';},2000);}
 async function fetchSources(){let r=await api('/api/sources');let h='';
 if(r.per_source){for(let s of r.per_source){h+='<div>'+s.url+'</div><div>IPV4: CT '+s.counts.ctcc+' CU '+s.counts.cucc+' CM '+s.counts.cmcc+' BGP '+s.counts.bgp+' | IPV6: CT '+s.counts6.ctcc+' CU '+s.counts6.cucc+' CM '+s.counts6.cmcc+' BGP '+s.counts6.bgp+'</div>';}}
@@ -981,11 +1319,15 @@ document.getElementById('stopBtn').style.display=s.status==='running'?'':'none';
 document.getElementById('startBtn').disabled=s.status==='running';
 document.getElementById('cronNext').textContent=s.next_run?('NEXT RUN: '+s.next_run):'CRON: OFF';
 if(s.source_total){let t=s.source_total,t6=s.source_total6||{};document.getElementById('srcTotal').textContent='IP源合计: IPV4 CT '+(t.ctcc||0)+' CU '+(t.cucc||0)+' CM '+(t.cmcc||0)+' BGP '+(t.bgp||0)+' | IPV6 CT '+(t6.ctcc||0)+' CU '+(t6.cucc||0)+' CM '+(t6.cmcc||0)+' BGP '+(t6.bgp||0);}
-if(s.summary){let b='';let yx=s.summary.yx_union||s.summary.unicom||[];b+='<b>YX ('+yx.length+')</b>: '+yx.join(', ')+'<br>';for(let k of ['unicom','telecom','mobile','bgp','ipv6']){b+='<b>'+k.toUpperCase()+'</b>: '+((s.summary[k]||[]).join(', ')||'—')+'<br>';}document.getElementById('best').innerHTML=b;}
+if(s.summary){let b='';let yx=s.summary.yx_union||s.summary.unicom||[];b+='<b>YX ('+yx.length+')</b>: '+yx.join(', ')+'<br>';for(let k of ['unicom','telecom','mobile','bgp','ipv6']){b+='<b>'+k.toUpperCase()+'</b>: '+((s.summary[k]||[]).join(', ')||'—')+'<br>';}if(s.summary.stage){let st=s.summary.stage;b+='<b>STAGE</b>: TCPING '+st.tested+' TESTED / '+st.survivors+' SURVIVORS (ELIM LOSS '+st.elim_loss+' LATENCY '+st.elim_latency+') | SPEEDTEST '+st.stage2_tested+' TESTED<br>';}document.getElementById('best').innerHTML=b;}
 let res=await api('/api/results');let box=document.getElementById('results');
-if(res.rows&&res.rows.length){box.innerHTML='<table class="results-tbl"><tr><th>IP</th><th>CARRIER</th><th>LATENCY (MS)</th><th>SPEED (MB/S)</th><th>ROUNDS</th></tr>'+res.rows.map(r=>'<tr><td class="ip-cell" data-ip="'+r.ip+'">'+r.ip+'</td><td>'+String(r.carrier||'').toUpperCase()+'</td><td>'+fmtLat(r.latency_ms)+'</td><td>'+(r.speed_bps?((r.speed_bps/1000000).toFixed(2)):'—')+'</td><td>'+r.rounds_ok+'/'+r.rounds_total+'</td></tr>').join('')+'</table>';
+if(res.rows&&res.rows.length){box.innerHTML='<table class="results-tbl"><tr><th>IP</th><th>CARRIER</th><th>LATENCY (MS)</th><th>SPEED (MB/S)</th><th>SCORE</th><th>ROUNDS</th></tr>'+res.rows.map(r=>'<tr><td class="ip-cell" data-ip="'+r.ip+'">'+r.ip+'</td><td>'+String(r.carrier||'').toUpperCase()+'</td><td>'+fmtLat(r.latency_ms)+'</td><td>'+(r.speed_bps?((r.speed_bps/1000000).toFixed(2)):'—')+'</td><td>'+(r.score!==null&&r.score!==undefined?Number(r.score).toFixed(2):'—')+'</td><td>'+r.rounds_ok+'/'+r.rounds_total+'</td></tr>').join('')+'</table>';
 box.querySelectorAll('.ip-cell').forEach(el=>{el.addEventListener('dblclick',()=>{let ip=el.getAttribute('data-ip');if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(ip).then(()=>showToast('COPIED: '+ip));}else{let ta=document.createElement('textarea');ta.value=ip;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();showToast('COPIED: '+ip);}});});}
 else{box.innerHTML='—';}
+let tt=s.tcping_top||(s.summary&&s.summary.tcping_top)||null;if(tt){tt=tt.filter(r=>r.ip&&r.ip.indexOf(':')<0);}let tb=document.getElementById('tcpingTop');
+if(tt&&tt.length){tb.innerHTML='<table class="results-tbl"><tr><th>IP</th><th>TEST 01</th><th>TEST 02</th><th>TEST 03</th><th>AVERAGE</th></tr>'+tt.map(r=>{let t=r.rounds||[];let c=i=>{let v=t[i];return (v===null||v===undefined)?'—':Number(v).toFixed(2);};return '<tr><td class="ip-cell" data-ip="'+r.ip+'">'+r.ip+'</td><td>'+c(0)+'</td><td>'+c(1)+'</td><td>'+c(2)+'</td><td>'+fmtLat(r.avg)+'</td></tr>';}).join('')+'</table>';
+tb.querySelectorAll('.ip-cell').forEach(el=>{el.addEventListener('dblclick',()=>{let ip=el.getAttribute('data-ip');if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(ip).then(()=>showToast('COPIED: '+ip));}else{let ta=document.createElement('textarea');ta.value=ip;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();showToast('COPIED: '+ip);}});});}
+else{tb.innerHTML='—';}
 let h=await api('/api/history');let hb=document.getElementById('history');
 if(h.runs&&h.runs.length){hb.textContent=h.runs.map(r=>'#'+r.id+' '+r.started_at+' SpeedTest:'+runShort(r.status)+' & Bark:'+barkShort(r.bark_status)).join('\\n');}
 else{hb.textContent='—';}}
@@ -1047,15 +1389,26 @@ class Handler(BaseHTTPRequestHandler):
             with _run_lock:
                 self._json(dict(run_state)); return
         if self.path == "/api/results":
+            # Latest run only: IPv4 first (score desc, capped at
+            # speedtest_count), then IPv6 (score desc, same cap).
+            cfg = load_config()
+            st_count = max(1, int(cfg.get("speedtest_count", 10)))
             con = sqlite3.connect(DB_PATH); con.row_factory = sqlite3.Row
             cur = con.cursor()
-            cur.execute("SELECT * FROM results ORDER BY run_id DESC, score DESC LIMIT 50")
+            latest = cur.execute("SELECT MAX(run_id) FROM results").fetchone()[0]
             rows = []
-            for r in cur.fetchall():
-                d = dict(r)
-                if d.get("latency_ms") is not None:
-                    d["latency_ms"] = round(float(d["latency_ms"]), 2)
-                rows.append(d)
+            if latest is not None:
+                all_rows = []
+                for r in cur.execute("SELECT * FROM results WHERE run_id=?", (latest,)).fetchall():
+                    d = dict(r)
+                    if d.get("latency_ms") is not None:
+                        d["latency_ms"] = round(float(d["latency_ms"]), 2)
+                    all_rows.append(d)
+                v4 = sorted([d for d in all_rows if d.get("version") == 4],
+                            key=lambda d: -(d.get("score") or 0))[:st_count]
+                v6 = sorted([d for d in all_rows if d.get("version") == 6],
+                            key=lambda d: -(d.get("score") or 0))[:st_count]
+                rows = v4 + v6
             con.close()
             self._json({"rows": rows}); return
         if self.path == "/api/history":
@@ -1084,7 +1437,8 @@ class Handler(BaseHTTPRequestHandler):
                     cfg["prefixes"].update(v)
                 else:
                     cfg[k] = v
-            for k in ("preferred_count", "concurrency", "port", "download_size_mb", "rounds", "ttl"):
+            for k in ("preferred_count", "concurrency", "port", "download_size_mb", "rounds", "ttl",
+                      "elim_loss_pct", "elim_latency_ms", "speedtest_count", "slowstart_secs"):
                 try:
                     cfg[k] = int(cfg[k])
                 except Exception:
@@ -1092,6 +1446,11 @@ class Handler(BaseHTTPRequestHandler):
             cfg["preferred_count"] = max(1, min(10, cfg["preferred_count"]))
             cfg["concurrency"] = max(1, min(50, cfg["concurrency"]))
             cfg["rounds"] = max(1, min(5, cfg["rounds"]))
+            cfg["download_size_mb"] = max(1, min(50, cfg["download_size_mb"]))
+            cfg["elim_loss_pct"] = max(0, min(100, cfg["elim_loss_pct"]))
+            cfg["elim_latency_ms"] = max(50, min(2000, cfg["elim_latency_ms"]))
+            cfg["speedtest_count"] = max(1, min(30, cfg["speedtest_count"]))
+            cfg["slowstart_secs"] = max(0, min(30, cfg["slowstart_secs"]))
             if cfg.get("cron_enabled") and (cfg.get("cron_expr") or "").strip():
                 ok, err = cron_validate(cfg["cron_expr"])
                 if not ok:
@@ -1110,6 +1469,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "not running"}); return
         if self.path == "/api/history/clear":
             db_clear_history()
+            with _run_lock:
+                run_state["tcping_top"] = None
+                if run_state.get("summary") is not None:
+                    run_state["summary"]["tcping_top"] = None
             self._json({"ok": True}); return
         self._json({"error": "not found"}, 404)
 
