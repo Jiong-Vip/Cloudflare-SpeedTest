@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflare Preferred IP + DDNS Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cf-optimizer
+ExecStart=/usr/bin/python3 /opt/cf-optimizer/app.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
