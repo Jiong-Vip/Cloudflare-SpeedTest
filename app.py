@@ -71,7 +71,9 @@ run_state = {"status": "idle", "phase": "", "progress": 0, "run_id": None,
              "tcping_top": None}
 cron_state = {"last_fire_minute": None}
 
-_CARRIER_WORD_RE = re.compile(r"\b(unicom|telecom|mobile|cucc|ctcc|cmcc|bgp|ipv6)\b", re.I)
+# NOTE: do not match inside URLs/paths (e.g. .../vvhan/ipv6.txt): a carrier
+# word preceded by "/" or "." or followed by "." belongs to a URL, not a label.
+_CARRIER_WORD_RE = re.compile(r"(?<![/.\w])(unicom|telecom|mobile|cucc|ctcc|cmcc|bgp|ipv6)(?![\w.])", re.I)
 
 def _upper_carriers(s):
     return _CARRIER_WORD_RE.sub(lambda m: m.group(0).upper(), str(s))
@@ -363,11 +365,58 @@ def parse_source_text(text):
         m6 = IPV6_RE.search(line)
         if m6 and ":" in m6.group(0):
             cand = m6.group(0)
+            # bare (non-bracket) IPv6: validate it; if invalid, try
+            # removing a folded-in ":<port>" (e.g. bare "2606:...:443#..."
+            # lines) and a trailing ":" left by the regex, then re-validate.
+            # Invalid candidates are dropped, never counted or tested.
+            try:
+                import ipaddress
+                _v6type = type(ipaddress.IPv6Address("::1"))
+
+                def _is_v6(s):
+                    try:
+                        return isinstance(ipaddress.ip_address(s), _v6type)
+                    except Exception:
+                        return False
+
+                if not _is_v6(cand):
+                    fixed = re.sub(r":\d{1,5}$", "", cand.rstrip(":"))
+                    if fixed == cand or not _is_v6(fixed):
+                        continue
+                    cand = fixed
+            except Exception:
+                continue
             carrier = _carrier_of(line) or "cucc"
             if cand not in seen6[carrier]:
                 seen6[carrier].add(cand)
                 v6[carrier].append(cand)
     return v4, v6
+
+def _fetch_url_text(url, attempts=3, timeout=15):
+    """Fetch one source URL with retries on transient errors (stdlib only).
+
+    The R4S -> bestcf.pages.dev path intermittently stalls mid-TLS-handshake
+    or mid-read (measured 2026-12-12: 5 of 12 single urlopen attempts timed
+    out at 30s, while the same URL succeeded 1-13s later on a fresh
+    connection). Retry transient network errors only; HTTP status errors
+    (e.g. 404) are raised at once and never retried. Returns decoded text.
+    """
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        try:
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", errors="ignore")
+        except HTTPError:
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt < attempts:
+                wait = 2 if attempt == 1 else 5
+                log_msg(f"IP源拉取重试 {url}: 第{attempt}次失败 {e}, {wait}s后重试")
+                time.sleep(wait)
+    raise last_err
+
 
 def fetch_sources(cfg):
     merged4 = {c: [] for c in CARRIERS}
@@ -382,9 +431,7 @@ def fetch_sources(cfg):
         if not url or url.startswith("#") or url.startswith("//"):
             continue
         try:
-            req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urlopen(req, timeout=30) as r:
-                text = r.read().decode("utf-8", errors="ignore")
+            text = _fetch_url_text(url)
             parsed4, parsed6 = parse_source_text(text)
             counts4 = {}
             counts6 = {}
