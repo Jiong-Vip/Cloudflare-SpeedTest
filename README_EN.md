@@ -1,0 +1,145 @@
+# Cloudflare-SpeedTest
+
+> Cloudflare preferred-IP speed test + Huawei Cloud DDNS + a geek-style web panel, implemented with the Python standard library only — zero third-party dependencies.
+
+[中文](README.md)
+
+## What it is
+
+This project runs on a small ARM home server (e.g. NanoPi R4S / Raspberry Pi) and repeats the following flow:
+
+1. Fetches IPv4 / IPv6 candidate addresses from several third-party preferred-IP lists, grouped by carrier (Telecom / Unicom / Mobile / Multi-line);
+2. Speed-tests only the local carrier (Unicom) candidates for real: ping latency, TCP connect, HTTPS download;
+3. Writes the preferred IPs per carrier to Huawei Cloud (international) DNS, with read-back verification;
+4. Pushes the DDNS result via Bark;
+5. Everything is configured, monitored and managed through a web panel.
+
+Use case: your home broadband is Unicom, and you want Cloudflare preferred IPs automatically synced to your own domain, so visitors from different carriers each resolve to a better IP.
+
+## Features
+
+- **IP source parsing**: supports the `IP:443#name | carrier | latency | speed` format as well as plain one-IP-per-line lists; IPv4 and IPv6 sources; multiple sources merged and deduplicated. A source line starting with `#` or `//` is a comment and is not fetched.
+- **Local-carrier-only testing**: only Unicom candidates are tested locally (ping latency / loss, TCP 443 connect, HTTPS download via `curl --resolve` to `speed.cloudflare.com`), ranked by download speed descending, then latency ascending, top N kept.
+- **Other carriers take the first N**: Telecom, Mobile and Multi-line are not tested locally; the first N entries from each source's ranking are used (N = preferred count).
+- **IPv6 without a carrier label defaults to Unicom**: IPv6 addresses from a source that does not distinguish carriers are treated as Unicom.
+- **Preferred count is a maximum**: if it is set to 3 but only 2 IPs are available, only 2 are submitted — no padding, no duplicates; a carrier with 0 IPs is skipped and its old DNS record is left untouched.
+- **yx is the union of the three carriers**: `yx.<domain>` default line = Unicom + Telecom + Mobile deduplicated (e.g. 3+3+3 = 9 IPs); the `yx` Liantong / Dianxin / Yidong lines take 3 each; `cu` / `ct` / `cm` take 3 each; the IPv6 list is written to the AAAA records of `yx` and `ipv6`.
+- **Huawei Cloud DDNS**: SDK-HMAC-SHA256 signed calls to the Huawei Cloud DNS API (`dns.ap-southeast-3.myhuaweicloud.com`); records are created if missing and updated if present, then verified by reading them back (TTL and content).
+- **Bark push**: after each run, the DDNS result is pushed in the format `DDNS结果：Success/Failure` followed by per-domain IP sections.
+- **No-data guard**: if the speed test yields no IP to submit at all, DDNS and the Bark push are both skipped and the run is recorded as failed, with the skip noted in the logs.
+- **CRON auto-run**: the panel supports 5-field CRON expressions (e.g. `0 */6 * * *` every 6 hours), default every 6 hours, disabled by default.
+- **Web panel**: dark theme by default with a light/dark toggle; progress bar with percentage; stop a running test; black-background green-text terminal-style logs; fixed UI words in UPPERCASE (except `Cloudflare` and `NanoPi R4S`); recent results are cleared before each run and an IP can be copied by double-clicking it; DDNS history can be cleared in one click (also deletes the database rows, so numbering restarts at #1); Toast notifications in the top-left corner.
+- **Settings save & load**: all settings (domain, preferred count, concurrency, port, download size, rounds, toggles, TTL, prefixes, IP sources, credentials, CRON) are persisted in a config file and can be read or changed in the panel at any time.
+
+## Requirements
+
+- Linux (verified on Armbian / Debian; works on ARM64 mini PCs and Raspberry Pi)
+- Python 3 (standard library only — no pip, no third-party packages)
+- `curl` and `ping` (used for the speed test)
+- A Huawei Cloud international account (DNS service) and a public domain hosted in Huawei Cloud DNS
+- A Bark push token (optional — push is skipped if empty)
+
+## Quick start
+
+```bash
+# 1. Copy the code to /opt/cf-optimizer
+sudo mkdir -p /opt/cf-optimizer
+sudo cp -r app.py static /opt/cf-optimizer/
+
+# 2. Copy the example config and fill in your own values (mode 600 — secrets live here only)
+sudo mkdir -p /opt/cf-optimizer/data
+sudo cp config.example.json /opt/cf-optimizer/data/config.json
+sudo chmod 600 /opt/cf-optimizer/data/config.json
+sudo nano /opt/cf-optimizer/data/config.json
+# At minimum fill in: domain (your domain), hw_ak, hw_sk, bark_token (optional)
+
+# 3. Install and start the systemd service
+sudo cp cf-optimizer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cf-optimizer.service
+
+# 4. Open the panel (from your LAN)
+# http://192.168.1.100:8080
+```
+
+The panel listens on port `8080` by default. LAN-only use is recommended; do not expose it directly to the public internet.
+
+## Configuration
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `domain` | `example.com` | Public domain (its zone must already exist in Huawei Cloud DNS) |
+| `preferred_count` | `3` | Preferred IPs per carrier (a maximum — fewer are submitted if fewer are available) |
+| `concurrency` | `20` | Speed-test concurrency |
+| `port` | `443` | Test port |
+| `download_size_mb` | `3` | HTTPS download size per IP per round (MB) |
+| `rounds` | `2` | Test rounds |
+| `ipv4_enabled` / `ipv6_enabled` | `true` | Whether to test / submit IPv4 / IPv6 |
+| `ttl` | `300` | DNS record TTL (seconds) |
+| `prefixes` | `yx/ct/cu/cm/ipv6` | Record prefixes |
+| `sources` | see below | IP source URL list |
+| `hw_ak` / `hw_sk` | `""` | Huawei Cloud AK / SK (config file only, never in code) |
+| `bark_token` | `""` | Bark push token (optional) |
+| `ddns_enabled` | `true` | Whether to run DDNS |
+| `test_host` | `speed.cloudflare.com` | Download host for the speed test |
+| `theme` | `dark` | Panel theme (`dark` / `light`) |
+| `cron_enabled` / `cron_expr` | `false` / `0 */6 * * *` | Scheduled auto-run switch and CRON expression |
+
+Default IP sources (all public third-party preferred-IP lists):
+
+```
+https://bestcf.pages.dev/uouin/all.txt
+https://bestcf.pages.dev/vvhan/ipv4.txt
+https://bestcf.pages.dev/wetest/ipv4.txt
+https://bestcf.pages.dev/cfyes/ipv4.txt
+https://bestcf.pages.dev/vvhan/ipv6.txt
+https://bestcf.pages.dev/cfyes/ipv6.txt
+```
+
+## DDNS record mapping
+
+Example with domain `example.com` and preferred count 3 (`yx` default line = union of 9 IPs):
+
+| Record | Type | Line | Content |
+| --- | --- | --- | --- |
+| `yx.example.com` | A | `default_view` | Unicom 3 + Telecom 3 + Mobile 3 (deduplicated) |
+| `yx.example.com` | AAAA | `default_view` | IPv6 preferred list |
+| `yx.example.com` | A | `Liantong` | Unicom top 3 |
+| `yx.example.com` | A | `Dianxin` | Telecom top 3 |
+| `yx.example.com` | A | `Yidong` | Mobile top 3 |
+| `ipv6.example.com` | AAAA | `default_view` | IPv6 preferred list |
+| `cu.example.com` | A | `default_view` | Unicom top 3 |
+| `ct.example.com` | A | `default_view` | Telecom top 3 |
+| `cm.example.com` | A | `default_view` | Mobile top 3 |
+
+## Bark push format
+
+```
+DDNS结果：Success
+[优选域名 yx.example.com]
+104.16.0.1
+104.16.0.2
+...
+[电信优选 ct.example.com]
+104.16.0.3
+...
+```
+
+Push URL: `https://api.day.app/<token>/Cloudflare优选<time>/<body>?group=R4S DDNS`.
+
+## Security notes
+
+- **Secrets belong in the config file only**: `hw_ak`, `hw_sk` and `bark_token` go in `/opt/cf-optimizer/data/config.json` (mode `600` recommended). Never put them in code and never commit them. `.gitignore` already excludes `data/`, `config.json` and `*.db`.
+- **Do not expose the panel publicly**: the panel has no login; it is meant for LAN use. If you need remote access, put it behind your own reverse-proxy authentication or Cloudflare Tunnel + Access.
+- **Rotate AK/SK regularly**: generate new credentials in Huawei Cloud from time to time and update them in the panel settings.
+- **Mind the test traffic**: each run downloads `candidates × rounds × download size` for every Unicom candidate; tune the parameters to your bandwidth.
+
+## Notes
+
+- The speeds shown in third-party preferred-IP lists were measured elsewhere and do not represent your local speed; trust the panel's local test results.
+- Domains and IPs in this README are examples — replace them with your own domain and real test results.
+- This project is provided "as is", without warranty of any kind.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
