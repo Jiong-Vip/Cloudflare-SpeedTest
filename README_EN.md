@@ -40,6 +40,13 @@ This project **does not use ICMP ping**. Latency is measured with TCPing: the Py
 - **Preferred count is a maximum**: if it is set to 3 but only 2 IPs are available, only 2 are submitted — no padding, no duplicates; a carrier with 0 IPs is skipped and its old DNS record is left untouched.
 - **yx is the union of the three carriers**: `yx.<domain>` default line = Unicom + Telecom + Mobile deduplicated, with a variable total — e.g. Unicom 3 + Telecom 4 + Mobile 4 = 11 IPs; the `yx` Liantong / Dianxin / Yidong lines take their own lists; `cu` / `ct` / `cm` take their own lists; the IPv6 list is written to the AAAA records of `yx` and `ipv6`.
 
+### Fetching IP sources: with retries
+
+- **Fetching with retries**: each IP source is fetched through `_fetch_url_text()`, with up to 3 attempts per source, a 15-second single-attempt timeout, and 2-second / 5-second backoff between attempts. Only transient errors are retried (timeouts, SSL errors, connection errors); HTTP status errors (e.g. 404) are reported after one attempt and not retried. Still pure standard library — no `curl` subprocess.
+- **Why retries are needed**: measurements showed the link from some networks to `bestcf.pages.dev` intermittently stalls, with a single-attempt handshake timeout rate of about 40% (the same URL succeeds 1–13 seconds later on the next attempt); with 3 attempts the per-source success rate is about 94% or better. Fetching is slower when retries kick in (about 64 seconds vs about 8 seconds when clean), in exchange for complete data.
+- **Bare-IPv6 parsing validation**: bare IPv6 addresses without brackets are validated with `ipaddress` and invalid ones are dropped, not counted; on failure the parser tries stripping a trailing `:` and one `:<digits>` port group before validating (so a port such as `2606:...:443#...` is not merged into the address), and time-like strings such as `12:34:56` are no longer miscounted as IPv6.
+- **Logs no longer mangle URLs**: the log function only uppercases standalone carrier words, so `ipv6` and similar words inside a URL / path are shown unchanged (e.g. `vvhan/ipv6.txt` is no longer displayed as `vvhan/IPV6.txt`).
+
 ### Already-deployed IPs are re-tested
 
 After fetching the IP sources, the program also queries **all A records** already deployed for the public domain (`yx` / `cu` / `ct` / `cm` prefixed hostnames plus the bare domain, merged into one pool with no carrier split), deduplicates them, and adds the ones not already in the source lists to the Unicom test pool, so good deployed IPs can stay. Queries run in parallel against Cloudflare DoH, Google DoH and the local resolver, each capped at about 8 seconds; a failed query is only logged as a warning and never aborts the run. Some resolvers may answer with non-public fake addresses (e.g. `198.18.0.0/15`); those are filtered out and never enter the test pool.
@@ -47,6 +54,7 @@ After fetching the IP sources, the program also queries **all A records** alread
 ## Features
 
 - **IP source parsing**: supports the `IP:443#name | carrier | latency | speed` format as well as plain one-IP-per-line lists; IPv4 and IPv6 sources; multiple sources merged and deduplicated. A source line starting with `#` or `//` is a comment and is not fetched.
+- **IP source fetching with retries**: up to 3 attempts per source, 15-second single-attempt timeout, 2-second / 5-second backoff, retrying only timeout / SSL / connection errors; bare IPv6 addresses are validated with `ipaddress` before they are counted.
 - **Two-stage speed test**: Stage 1 TCPing screening (zero download), Stage 2 real download tests on only the lowest-latency top N — saving traffic while measuring steady-state speed.
 - **Weighted scoring**: balances download speed, low latency and stability; high loss is penalized steeply.
 - **Deployed-IP re-testing**: the public domain's existing A-record IPs are automatically added to the test pool.
