@@ -1,1 +1,38 @@
-{"bark_token":"","concurrency":20,"cron_enabled":false,"cron_expr":"0 */6 * * *","ddns_enabled":true,"domain":"example.com","download_size_mb":3,"hw_ak":"","hw_sk":"","ipv4_enabled":true,"ipv6_enabled":true,"port":443,"preferred_count":3,"prefixes":{"cm":"cm","ct":"ct","cu":"cu","ipv6":"ipv6","yx":"yx"},"rounds":2,"sources":["https://bestcf.pages.dev/uouin/all.txt","https://bestcf.pages.dev/vvhan/ipv4.txt","https://bestcf.pages.dev/wetest/ipv4.txt","https://bestcf.pages.dev/cfyes/ipv4.txt","https://bestcf.pages.dev/vvhan/ipv6.txt","https://bestcf.pages.dev/cfyes/ipv6.txt"],"test_host":"speed.cloudflare.com","theme":"dark","ttl":300}
+{
+  "domain": "example.com",
+  "preferred_count": 3,
+  "concurrency": 20,
+  "port": 443,
+  "download_size_mb": 10,
+  "elim_loss_pct": 5,
+  "elim_latency_ms": 250,
+  "speedtest_count": 10,
+  "slowstart_secs": 1,
+  "rounds": 2,
+  "ipv4_enabled": true,
+  "ipv6_enabled": true,
+  "ttl": 300,
+  "prefixes": {
+    "yx": "yx",
+    "ct": "ct",
+    "cu": "cu",
+    "cm": "cm",
+    "ipv6": "ipv6"
+  },
+  "sources": [
+    "https://bestcf.pages.dev/uouin/all.txt",
+    "https://bestcf.pages.dev/vvhan/ipv4.txt",
+    "https://bestcf.pages.dev/wetest/ipv4.txt",
+    "https://bestcf.pages.dev/cfyes/ipv4.txt",
+    "https://bestcf.pages.dev/vvhan/ipv6.txt",
+    "https://bestcf.pages.dev/cfyes/ipv6.txt"
+  ],
+  "hw_ak": "",
+  "hw_sk": "",
+  "bark_token": "",
+  "ddns_enabled": true,
+  "test_host": "speed.cloudflare.com",
+  "theme": "dark",
+  "cron_enabled": false,
+  "cron_expr": "0 */6 * * *"
+}
