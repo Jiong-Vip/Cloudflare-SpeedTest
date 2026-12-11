@@ -140,6 +140,15 @@ Push URL: `https://api.day.app/<token>/Cloudflare优选<time>/<body>?group=R4S D
 - Domains and IPs in this README are examples — replace them with your own domain and real test results.
 - This project is provided "as is", without warranty of any kind.
 
+## Disclaimer
+
+- **For personal learning and exchange only**: this is a personal learning project for studying Cloudflare preferred-IP speed testing, DNS synchronization and home-network automation. Do not use it for commercial purposes or large-scale public services.
+- **Please follow Cloudflare's terms of use**: by using this project you agree to comply with Cloudflare's Terms of Service, Acceptable Use Policy and related usage rules. Speed tests use only Cloudflare's official public speed-test endpoint `speed.cloudflare.com`; this project does not bypass, forge or abuse any Cloudflare service or API. Please keep the test frequency and download volume reasonable and do not place unnecessary load on Cloudflare's network.
+- **Please follow applicable laws and third-party terms**: when using this project, comply with the laws and regulations of your country or region, as well as the terms of Huawei Cloud, third-party IP list providers, Bark and other services involved. Do not use this project for any unlawful purpose, to infringe on others' lawful rights, to circumvent network management, or for any other improper use; any resulting liability is the user's own responsibility.
+- **Not affiliated with the vendors**: this project is not affiliated with, sponsored by, endorsed by or otherwise connected to Cloudflare, Huawei Cloud, Bark or any third-party IP list provider. All trademarks and names belong to their respective owners.
+- **No guarantee for third-party content**: third-party preferred-IP lists are maintained by their respective providers, who are responsible for their content, accuracy and availability; this project makes no guarantee about them. Speed-test results are for reference only — your real network quality is what you actually experience locally.
+- **Provided "as is"**: this project is provided "as is", without any express or implied warranty, including but not limited to merchantability and fitness for a particular purpose. The authors are not liable for any direct or indirect loss arising from its use (including but not limited to DNS misconfiguration, service interruption, traffic costs or account issues). Please make sure you understand how it works and the risks involved before using it, and keep your AK/SK and tokens safe.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
