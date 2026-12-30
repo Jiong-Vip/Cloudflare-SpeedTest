@@ -180,6 +180,11 @@ Push URL: `https://api.day.app/<token>/Cloudflare优选<time>/<body>?group=R4S D
 - Domains and IPs in this README are examples — replace them with your own domain and real test results.
 - This project is provided "as is", without warranty of any kind.
 
+## Contact
+
+Questions and feedback via the Telegram two-way bot: [@Drzo_Talk_Bot](https://t.me/Drzo_Talk_Bot)
+(Messages are forwarded to me personally; never send passwords, tokens, or other secrets. Replies are best-effort.)
+
 ## Disclaimer
 
 - **For personal learning and exchange only**: this is a personal learning project for studying Cloudflare preferred-IP speed testing, DNS synchronization and home-network automation. Do not use it for commercial purposes or large-scale public services.
