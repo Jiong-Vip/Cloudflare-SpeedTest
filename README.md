@@ -1,8 +1,8 @@
+<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
+
 # Cloudflare-SpeedTest
 
 > Cloudflare 优选 IP 测速 + 华为云 DDNS + 极客风 Web 面板，Python 标准库实现，零第三方依赖。
-
-[English](README_EN.md)
 
 ## 简介
 
@@ -191,4 +191,4 @@ DDNS结果：Success
 
 ## License
 
-MIT — 详见 [LICENSE](LICENSE)。
+[MITNC-1.1](LICENSE)（MIT + No Capture License，source-available，非 OSI 开源许可）。
